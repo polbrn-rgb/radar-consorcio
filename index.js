@@ -25,16 +25,16 @@ export const TRUSTED_DOMAINS = [
   'einvestidor.estadao.com.br', 'moneytimes.com.br', 'investnews.com.br', 'oglobo.globo.com'
 ];
 
-// Consórcio só interessa se for de imóveis ou veículos (como os da Ademicon) e não for "consórcio" de outro tipo.
-const ASSUNTO_CONSORCIO = /im[óo]ve|imobili|ve[íi]culo|autom[óo]ve|\bautos?\b|\bcarros?\b|\bmotos?\b|caminh|pesados|carta de cr[ée]dito|contempla|\blances?\b|administradora|\babac\b|banco central|\bbc\b|ademicon/i;
-const FORA_DO_ASSUNTO = /cons[óo]rcio (p[úu]blico|intermunicipal|de munic[íi]pios|de sa[úu]de|de obras?|construtor|de empresas|de energia|de hidrel[ée]trica|de [áa]gua|de saneamento|de transporte|de ônibus|de onibus|de seguran[çc]a)|cons[óo]rcio (vence|vencedor)|licita[çc][ãa]o|concess[ãa]o|parceria p[úu]blico|\bsus\b|prefeitura/i;
+// Interessa o consórcio como produto financeiro de compra de bens (vendido por administradoras como Ademicon, Porto etc.).
+// Barra os outros "consórcios": prefeituras, municípios, empresas/construtoras, obras, licitações, energia etc.
+const FORA_DO_ASSUNTO = /cons[óo]rcios? (p[úu]blicos?|intermunicipais?|de munic[íi]pios|municipais?|de sa[úu]de|de obras?|construtor\w*|de empresas|empresariais|de energia|de hidrel[ée]tric\w*|de [áa]gua|de saneamento|de transporte|de [ôo]nibus|de seguran[çc]a|de desenvolvimento|de infraestrutura|de pesquisa|de bancos)|cons[óo]rcios? (vence\w*|vencedor\w*|formado\w*|liderado\w*|re[úu]ne\w*)|licita[çc][ãa]o|concess[ãa]o|parceria p[úu]blico|\bsus\b|prefeitur\w*|governo (estadual|municipal)|C[âa]mara Municipal/i;
 
-// Cada tópico vira uma busca própria; `match` garante que o título realmente fala do assunto.
+// Cada tópico vira uma busca própria; `match` é um filtro grosso, o Gemini faz o julgamento final.
 export const TOPICS = [
   {
-    key: 'consorcio', label: '📊 CONSÓRCIO (imóveis e veículos)', max: 5,
-    query: 'consórcio (imóvel OR imobiliário OR veículo OR automóvel OR moto OR carro OR caminhão OR "carta de crédito") when:2d',
-    match: (t) => /cons[óo]rcio/i.test(t) && ASSUNTO_CONSORCIO.test(t) && !FORA_DO_ASSUNTO.test(t)
+    key: 'consorcio', label: '📊 CONSÓRCIO', max: 5,
+    query: 'consórcio (administradora OR contemplação OR "carta de crédito" OR cota OR ABAC OR "Banco Central" OR imóveis OR veículos OR Porto OR Ademicon OR Embracon OR Rodobens OR Itaú OR Bradesco OR Santander OR "Banco do Brasil") when:2d',
+    match: (t) => /cons[óo]rcio/i.test(t) && !FORA_DO_ASSUNTO.test(t)
   },
   { key: 'ademicon', label: '🏢 ADEMICON', query: 'ademicon when:7d', match: (t) => /ademicon/i.test(t), max: 3 }
 ];
@@ -145,13 +145,13 @@ export async function summarize(sections, { models = GEMINI_MODELS, waitMs = 500
     articles.map(a => ({ id: a.id, assunto: topic.key, titulo: a.title, veiculo: a.outlet })));
   if (!items.length) return new Map();
 
-  const prompt = `Você edita um resumo diário de notícias sobre CONSÓRCIOS DE IMÓVEIS E DE VEÍCULOS (carros, motos, caminhões), como os da administradora Ademicon, e sobre a própria Ademicon. Notícias sobre outras empresas do setor também servem.
+  const prompt = `Você edita um resumo diário de notícias sobre CONSÓRCIO como produto financeiro de aquisição de bens (imóveis, veículos, serviços etc.), vendido por administradoras como Ademicon, Porto, Embracon, Rodobens e bancos, incluindo mercado, regras do Banco Central/ABAC, números do setor, lançamentos e dicas ao consumidor; e sobre a própria Ademicon. Notícias de outras empresas do setor também servem.
 
 Notícias (só os títulos estão disponíveis):
 ${JSON.stringify(items)}
 
 Para cada notícia relevante, escreva um resumo de UMA frase curta em português, usando SOMENTE o que está no título. Não invente números, causas nem detalhes.
-Descarte (não inclua) notícias que não tratem de consórcio de imóveis/veículos nem da Ademicon (ex.: consórcio público, de municípios, de obras, de empresas, de saúde) e repetições do mesmo fato (mantenha uma só).
+Descarte (não inclua) notícias que não tratem desse consórcio de consumo nem da Ademicon, como consórcio de prefeituras ou municípios, consórcio público, entre empresas ou construtoras, de obras, licitações, energia, saúde, ou a palavra consórcio usada para outro fim e repetições do mesmo fato (mantenha uma só).
 Responda APENAS JSON: {"itens":[{"id":"<id exato>","resumo":"..."}]}`;
 
   let lastError;
