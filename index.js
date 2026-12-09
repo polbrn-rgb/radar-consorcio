@@ -87,6 +87,10 @@ export function extractSourceUrls(xml) {
 export function isTrusted(sourceUrl) {
   let host;
   try { host = new URL(sourceUrl).hostname.toLowerCase().replace(/^www\./, ''); } catch { return false; }
+  // gov.br e in.gov.br só valem no portal federal; subdomínios de estados/prefeituras (sp.gov.br etc.) não.
+  if (host === 'gov.br' || host.endsWith('.gov.br')) {
+    return host === 'gov.br' || host === 'in.gov.br' || host === 'bcb.gov.br' || host.endsWith('.bcb.gov.br');
+  }
   return TRUSTED_DOMAINS.some(d => host === d || host.endsWith(`.${d}`));
 }
 
