@@ -6,6 +6,7 @@ import Parser from 'rss-parser';
 const BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
 const parser = new Parser({ timeout: 15000 });
 
+const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || '').trim();
 const TELEGRAM_BOT_TOKEN = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
 const TELEGRAM_CHAT_ID = (process.env.TELEGRAM_CHAT_ID || '').trim();
 const FIREBASE_SERVICE_ACCOUNT = process.env.FIREBASE_SERVICE_ACCOUNT;
@@ -24,10 +25,18 @@ export const TRUSTED_DOMAINS = [
   'einvestidor.estadao.com.br', 'moneytimes.com.br', 'investnews.com.br', 'oglobo.globo.com'
 ];
 
+// Consórcio só interessa se for de imóveis ou veículos (como os da Ademicon) e não for "consórcio" de outro tipo.
+const ASSUNTO_CONSORCIO = /im[óo]ve|imobili|ve[íi]culo|autom[óo]ve|\bautos?\b|\bcarros?\b|\bmotos?\b|caminh|pesados|carta de cr[ée]dito|contempla|\blances?\b|administradora|\babac\b|banco central|\bbc\b|ademicon/i;
+const FORA_DO_ASSUNTO = /cons[óo]rcio (p[úu]blico|intermunicipal|de munic[íi]pios|de sa[úu]de|de obras?|construtor|de empresas|de energia|de hidrel[ée]trica|de [áa]gua|de saneamento|de transporte|de ônibus|de onibus|de seguran[çc]a)|cons[óo]rcio (vence|vencedor)|licita[çc][ãa]o|concess[ãa]o|parceria p[úu]blico|\bsus\b|prefeitura/i;
+
 // Cada tópico vira uma busca própria; `match` garante que o título realmente fala do assunto.
 export const TOPICS = [
-  { key: 'consorcio', label: '📊 CONSÓRCIO', query: 'consórcio when:2d', match: /cons[óo]rcio/i, max: 5 },
-  { key: 'ademicon', label: '🏢 ADEMICON', query: 'ademicon when:7d', match: /ademicon/i, max: 3 }
+  {
+    key: 'consorcio', label: '📊 CONSÓRCIO (imóveis e veículos)', max: 5,
+    query: 'consórcio (imóvel OR imobiliário OR veículo OR automóvel OR moto OR carro OR caminhão OR "carta de crédito") when:2d',
+    match: (t) => /cons[óo]rcio/i.test(t) && ASSUNTO_CONSORCIO.test(t) && !FORA_DO_ASSUNTO.test(t)
+  },
+  { key: 'ademicon', label: '🏢 ADEMICON', query: 'ademicon when:7d', match: (t) => /ademicon/i.test(t), max: 3 }
 ];
 
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
@@ -38,7 +47,7 @@ export const feedUrl = (query) => {
 };
 
 function checkEnv() {
-  const missing = Object.entries({ TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, FIREBASE_SERVICE_ACCOUNT })
+  const missing = Object.entries({ GEMINI_API_KEY, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, FIREBASE_SERVICE_ACCOUNT })
     .filter(([, v]) => !v)
     .map(([k]) => k);
   if (missing.length) {
@@ -106,7 +115,7 @@ async function fetchFeed(url) {
 export function toCandidates(items, topic) {
   const seen = new Set();
   return items
-    .filter(item => item.title && item.link && isTrusted(item.sourceUrl) && topic.match.test(item.title))
+    .filter(item => item.title && item.link && isTrusted(item.sourceUrl) && topic.match(item.title))
     .map(item => ({
       id: generateDocId(item.title),
       title: item.title.replace(/\s[-–|]\s[^-–|]{2,40}$/, '').trim(),
@@ -125,15 +134,79 @@ async function pickUnused(candidates, max) {
   return candidates.filter((c, i) => !snaps[i].exists).slice(0, max);
 }
 
-export function buildMessage(sections, date = new Date()) {
-  const day = date.toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo' });
-  const parts = [`🗞️ Radar Consórcio — ${day}`];
-  for (const { topic, articles } of sections) {
-    if (!articles.length) continue;
-    parts.push(`\n${topic.label}`);
-    articles.forEach(a => parts.push(`\n• ${a.title}\n${a.outlet ? `${a.outlet} — ` : ''}${a.link}`));
+const GEMINI_MODELS = ['gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite'];
+
+const escapeHtml = (t = '') => t.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+// Pede ao Gemini para descartar o que não é de consórcio de imóveis/veículos, juntar repetidas e resumir em 1 frase.
+// Só recebe títulos (o feed não traz o texto), então é instruído a não acrescentar nada além deles.
+export async function summarize(sections, { models = GEMINI_MODELS, waitMs = 5000 } = {}) {
+  const items = sections.flatMap(({ topic, articles }) =>
+    articles.map(a => ({ id: a.id, assunto: topic.key, titulo: a.title, veiculo: a.outlet })));
+  if (!items.length) return new Map();
+
+  const prompt = `Você edita um resumo diário de notícias sobre CONSÓRCIOS DE IMÓVEIS E DE VEÍCULOS (carros, motos, caminhões), como os da administradora Ademicon, e sobre a própria Ademicon. Notícias sobre outras empresas do setor também servem.
+
+Notícias (só os títulos estão disponíveis):
+${JSON.stringify(items)}
+
+Para cada notícia relevante, escreva um resumo de UMA frase curta em português, usando SOMENTE o que está no título. Não invente números, causas nem detalhes.
+Descarte (não inclua) notícias que não tratem de consórcio de imóveis/veículos nem da Ademicon (ex.: consórcio público, de municípios, de obras, de empresas, de saúde) e repetições do mesmo fato (mantenha uma só).
+Responda APENAS JSON: {"itens":[{"id":"<id exato>","resumo":"..."}]}`;
+
+  let lastError;
+  for (const model of models) {
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      try {
+        const response = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': GEMINI_API_KEY },
+          body: JSON.stringify({
+            contents: [{ parts: [{ text: prompt }] }],
+            generationConfig: { temperature: 0.2, responseMimeType: 'application/json' }
+          }),
+          signal: AbortSignal.timeout(60000)
+        });
+        if (!response.ok) {
+          lastError = new Error(`${model} respondeu ${response.status}`);
+          if (response.status !== 429 && response.status < 500) break; // 400/403/404: próximo modelo
+          if (attempt < 2) await sleep(waitMs);
+          continue;
+        }
+        const data = await response.json();
+        const raw = (data.candidates?.[0]?.content?.parts?.[0]?.text || '')
+          .replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim();
+        const parsed = JSON.parse(raw);
+        const list = Array.isArray(parsed) ? parsed : parsed.itens;
+        if (!Array.isArray(list)) throw new Error('JSON sem "itens"');
+        const known = new Set(items.map(i => i.id));
+        return new Map(list.filter(i => known.has(i.id) && i.resumo).map(i => [i.id, String(i.resumo).trim()]));
+      } catch (err) {
+        lastError = err;
+        if (attempt < 2) await sleep(waitMs);
+      }
+    }
   }
-  return parts.join('\n');
+  console.warn(`Gemini indisponível (${lastError?.message}); enviando só os títulos filtrados.`);
+  return null;
+}
+
+// summaries: Map id -> resumo (null = Gemini falhou: usa o título). Link embutido no nome do veículo.
+export function buildMessage(sections, summaries = null, date = new Date()) {
+  const day = date.toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo' });
+  const parts = [`🗞️ <b>Radar Consórcio</b> — ${day}`];
+  for (const { topic, articles } of sections) {
+    const shown = articles.filter(a => !summaries || summaries.has(a.id));
+    if (!shown.length) continue;
+    parts.push(`\n<b>${topic.label}</b>`);
+    for (const a of shown) {
+      const text = escapeHtml(summaries?.get(a.id) || a.title);
+      const outlet = escapeHtml(a.outlet || 'Leia');
+      parts.push(`\n• ${text} (<a href="${escapeHtml(a.link)}">${outlet}</a>)`);
+    }
+  }
+  return parts.length > 1 ? parts.join('\n') : '';
 }
 
 // Divide o texto em partes de até `limit` caracteres, quebrando em linhas e sem cortar emojis.
@@ -165,7 +238,7 @@ export async function sendTelegramMessage(text) {
     const response = await fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ chat_id: TELEGRAM_CHAT_ID, text: chunk, disable_web_page_preview: true })
+      body: JSON.stringify({ chat_id: TELEGRAM_CHAT_ID, text: chunk, parse_mode: 'HTML', disable_web_page_preview: true })
     });
     const data = await response.json();
     if (!data.ok) {
@@ -212,8 +285,11 @@ async function run() {
       process.exit(0);
     }
 
-    await sendTelegramMessage(buildMessage(sections));
-    await markAsUsed(all); // só marca depois de enviar, para não perder notícia se o envio falhar
+    const summaries = await summarize(sections);
+    const message = buildMessage(sections, summaries);
+    if (message) await sendTelegramMessage(message);
+    else console.log('Gemini descartou todas as notícias como fora do assunto.');
+    await markAsUsed(all); // marca enviadas e descartadas (não reavalia amanhã); só depois do envio
     console.log('Rotina concluída com sucesso!');
     process.exit(0);
   } catch (error) {
