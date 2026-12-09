@@ -32,11 +32,11 @@ const FORA_DO_ASSUNTO = /cons[óo]rcios? (p[úu]blicos?|intermunicipais?|de muni
 // Cada tópico vira uma busca própria; `match` é um filtro grosso, o Gemini faz o julgamento final.
 export const TOPICS = [
   {
-    key: 'consorcio', label: '📊 CONSÓRCIO', max: 5,
-    query: 'consórcio (administradora OR contemplação OR "carta de crédito" OR cota OR ABAC OR "Banco Central" OR imóveis OR veículos OR Porto OR Ademicon OR Embracon OR Rodobens OR Itaú OR Bradesco OR Santander OR "Banco do Brasil") when:2d',
+    key: 'consorcio', label: '📊 CONSÓRCIO', max: 5, pool: 15,
+    query: 'consórcio (administradora OR contemplação OR "carta de crédito" OR cota OR ABAC OR "Banco Central" OR imóveis OR veículos OR Porto OR Ademicon OR Embracon OR Rodobens OR Itaú OR Bradesco OR Santander OR "Banco do Brasil") when:3d',
     match: (t) => /cons[óo]rcio/i.test(t) && !FORA_DO_ASSUNTO.test(t)
   },
-  { key: 'ademicon', label: '🏢 ADEMICON', query: 'ademicon when:7d', match: (t) => /ademicon/i.test(t), max: 3 }
+  { key: 'ademicon', label: '🏢 ADEMICON', query: 'ademicon when:7d', match: (t) => /ademicon/i.test(t), max: 3, pool: 8 }
 ];
 
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
@@ -127,11 +127,11 @@ export function toCandidates(items, topic) {
     .filter(c => (seen.has(c.id) ? false : seen.add(c.id)));
 }
 
-async function pickUnused(candidates, max) {
+async function pickUnused(candidates, pool) {
   if (!candidates.length) return [];
   const refs = candidates.map(c => getDb().collection(NOTICIAS_COLLECTION).doc(c.id));
   const snaps = await getDb().getAll(...refs); // uma leitura em lote
-  return candidates.filter((c, i) => !snaps[i].exists).slice(0, max);
+  return candidates.filter((c, i) => !snaps[i].exists).slice(0, pool);
 }
 
 const GEMINI_MODELS = ['gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite'];
@@ -197,7 +197,7 @@ export function buildMessage(sections, summaries = null, date = new Date()) {
   const day = date.toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo' });
   const parts = [`🗞️ <b>Radar Consórcio</b> — ${day}`];
   for (const { topic, articles } of sections) {
-    const shown = articles.filter(a => !summaries || summaries.has(a.id));
+    const shown = articles.filter(a => !summaries || summaries.has(a.id)).slice(0, topic.max);
     if (!shown.length) continue;
     parts.push(`\n<b>${topic.label}</b>`);
     for (const a of shown) {
@@ -273,7 +273,7 @@ async function run() {
       const feed = await fetchFeed(feedUrl(topic.query));
       if (!feed) { sections.push({ topic, articles: [] }); continue; }
       anyFeedOk = true;
-      const articles = await pickUnused(toCandidates(feed.items || [], topic), topic.max);
+      const articles = await pickUnused(toCandidates(feed.items || [], topic), topic.pool);
       console.log(`${topic.key}: ${articles.length} notícia(s) inédita(s) de fontes confiáveis.`);
       sections.push({ topic, articles });
     }
@@ -286,6 +286,9 @@ async function run() {
     }
 
     const summaries = await summarize(sections);
+    if (summaries) {
+      for (const a of all.filter(x => !summaries.has(x.id))) console.log(`Descartada pelo Gemini: ${a.title} (${a.outlet})`);
+    }
     const message = buildMessage(sections, summaries);
     if (message) await sendTelegramMessage(message);
     else console.log('Gemini descartou todas as notícias como fora do assunto.');
